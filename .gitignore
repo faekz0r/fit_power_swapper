@@ -1,0 +1,17 @@
+.venv/
+*.pyc
+*.pyo
+*.pyd
+*.pyw
+*.pyz
+*.pywz
+*.pyzw
+*.pyzwz
+*.pyzwzw
+*.pyzwzwzw
+fit-javascript-sdk/*
+fit-python-sdk/*
+FitSDKRelease_21.171.00/
+*.fit
+*.csv
+dev/
