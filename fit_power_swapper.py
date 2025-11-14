@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
-Tkinter utility for swapping Garmin FIT primary power data with a secondary
-developer field named ``Power2``.
+Tkinter/CLI utility for swapping Garmin FIT primary power data with a secondary
+developer field with definition number 0 (commonly named ``Power2``).
 
 Usage
 -----
-Run this module directly to open the GUI::
-
+GUI:
     python fit_power_swapper.py
 
-Select a FIT file, choose whether to swap the primary ``power`` field with
-``Power2`` or overwrite it, then optionally pick an explicit output path. If no
-output path is provided, the tool saves alongside the original file with a
-``-swapped`` suffix.
+CLI:
+    python fit_power_swapper.py INPUT.fit [OUTPUT.fit] --mode {swap,overwrite}
+
+If no output path is provided, the tool saves alongside the original file with
+either a ``-swapped`` or ``-overwritten`` suffix, depending on the mode.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -29,6 +29,9 @@ from fit_tool.fit_file import FitFile
 from fit_tool.data_message import DataMessage
 from fit_tool.field import Field
 from fit_tool.developer_field import DeveloperField
+
+if TYPE_CHECKING:  # pragma: no cover - type checking only
+    from fit_encoder import FitMessage
 
 
 LOGGER = logging.getLogger(__name__)
@@ -59,89 +62,6 @@ def _resolve_field_by_name(message: DataMessage, target_name: str) -> Optional[F
         if candidate.name and candidate.name.lower() == lower and candidate.is_valid():
             return candidate
     return None
-
-
-def _resolve_developer_field_by_name(message: DataMessage, target_name: str) -> Optional[DeveloperField]:
-    """Return a developer field by name, ignoring case."""
-    field = message.get_developer_field_by_name(target_name)
-    if field and field.is_valid():
-        return field
-    lower = target_name.lower()
-    for candidate in message.developer_fields:
-        if candidate.name and candidate.name.lower() == lower and candidate.is_valid():
-            return candidate
-    return None
-
-
-def _swap_power_in_csv(csv_path: str, mode: str) -> ProcessingStats:
-    """Swap or overwrite power values in the CSV file."""
-    import csv
-
-    LOGGER.info(f"Swapping power values in CSV: {csv_path}")
-
-    # Read the CSV
-    rows = []
-    with open(csv_path, 'r', newline='', encoding='utf-8') as f:
-        reader = csv.reader(f)
-        rows = list(reader)
-
-    if not rows:
-        raise ValueError("CSV file is empty")
-
-    header, data_rows = rows[0], rows[1:]
-    total_records = 0
-    records_with_power2 = 0
-    updated_records = 0
-
-    for row in data_rows:
-        if len(row) < 4 or row[0] != "Data" or row[2] != "record":
-            continue
-
-        total_records += 1
-        power_idx = None
-        power2_idx = None
-
-        # Scan through field triplets: Field N, Value N, Units N
-        i = 3  # Start after Type, Local Number, Message
-        while i + 2 < len(row):
-            field_name = row[i]
-            if field_name == "power":
-                power_idx = i + 1  # Value is at i+1
-            elif field_name == "Power2":
-                power2_idx = i + 1  # Value is at i+1
-            i += 3  # Move to next field triplet
-
-        if power_idx is not None and power2_idx is not None:
-            records_with_power2 += 1
-
-            power_value = row[power_idx]
-            power2_value = row[power2_idx]
-
-            if mode == MODE_SWAP:
-                # Swap the values
-                row[power_idx] = power2_value
-                row[power2_idx] = power_value
-            elif mode == MODE_OVERWRITE:
-                # Overwrite power with Power2
-                row[power_idx] = power2_value
-
-            updated_records += 1
-            LOGGER.debug(f"Updated record {updated_records}: power {power_value} -> {row[power_idx]}")
-
-    LOGGER.info(f"CSV processing complete: {total_records} records, {records_with_power2} with Power2, {updated_records} updated")
-
-    # Write back the modified CSV
-    with open(csv_path, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.writer(f)
-        writer.writerow(header)
-        for row in data_rows:
-            writer.writerow(row)
-
-    return ProcessingStats(
-        total_record_messages=total_records,
-        records_with_power2=records_with_power2,
-        updated_records=updated_records,
-    )
 
 
 def _resolve_developer_field_by_number(message: DataMessage, field_id: int) -> Optional[DeveloperField]:
@@ -357,7 +277,7 @@ def process_fit_file(input_path: str, output_path: str, mode: str) -> Processing
 
 
 
-def _convert_fit_tool_message(message, local_num: int) -> Optional[FitMessage]:
+def _convert_fit_tool_message(message, local_num: int) -> Optional["FitMessage"]:
     """Convert a fit-tool message to our FitMessage format."""
     try:
         from fit_encoder import FitMessage, FitField, DeveloperField, FitConstants

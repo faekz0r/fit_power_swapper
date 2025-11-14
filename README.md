@@ -18,18 +18,22 @@ pip install -r requirements.txt
 ```
 
 Required packages:
-- `fitparse` - for parsing FIT files
-- `fit-tool` - for writing FIT files
+- `fit-tool` - for decoding FIT files
 - `tkinter` - included with Python (GUI framework)
 
+Internally, this project uses `fit-tool` for **reading** FIT files and a custom
+`fit_encoder.py` implementation for **writing** fully compatible FIT files.
+
 ## Usage
+
+### GUI
 
 Run the GUI application:
 ```bash
 python fit_power_swapper.py
 ```
 
-### Steps:
+### GUI Steps
 1. Click "Browse..." to select a Garmin FIT file
 2. Choose processing mode:
    - **Swap**: Exchange primary power ↔ dev_field_0_0
@@ -37,12 +41,24 @@ python fit_power_swapper.py
 3. Optionally specify an output file path
 4. Click "Process" to generate the modified FIT file
 
+### CLI
+
+You can also use a simple CLI:
+
+```bash
+python fit_power_swapper.py input.fit [output.fit] --mode {swap,overwrite}
+```
+
+- If `output.fit` is omitted, the tool writes alongside the input file with:
+  - `-swapped` suffix for **swap** mode
+  - `-overwritten` suffix for **overwrite** mode
+
 ## File Requirements
 
 - Input file must be a valid Garmin FIT file (`.fit` extension)
 - File must contain `record` messages with both:
   - Primary `power` field
-  - Developer field `dev_field_0_0` (field definition number 0)
+  - Developer field `dev_field_0_0` (field definition number 0, commonly named `Power2`)
 
 **Important**: This tool is designed for FIT files that contain a developer field with definition number 0 (`dev_field_0_0`). These are typically created by cycling computers or power meters that record secondary power data (e.g., from a second power source, sensor, or calculated power values).
 
