@@ -152,69 +152,20 @@ def _resolve_developer_field_by_number(message: DataMessage, field_id: int) -> O
     return None
 
 
-def _decode_dev_field_0_0(encoded_bytes):
-    """Decode dev_field_0_0 values from pairs of bytes to 16-bit values.
-
-    dev_field_0_0 stores power values as little-endian byte pairs.
-    Example: [64, 1, 134, 1] -> [320, 390]
-
-    If there's an odd number of bytes, the last byte is treated as a
-    single byte with high byte = 0.
-    """
-    values = []
-    # Process bytes in pairs, but handle odd counts
-    for i in range(0, len(encoded_bytes), 2):
-        low_byte = encoded_bytes[i]
-        high_byte = encoded_bytes[i + 1] if i + 1 < len(encoded_bytes) else 0
-        # Combine as little-endian: low_byte + (high_byte << 8)
-        power_value = low_byte + (high_byte << 8)
-        LOGGER.debug(f"dev_field_0_0 decode: bytes [{i}]:{low_byte}, [{i+1}]:{high_byte} -> {power_value}")
-        values.append(power_value)
-    return values
-
-
-def _encode_dev_field_0_0_value(field, index, power_value):
-    """Encode a 16-bit power value back into dev_field_0_0 as two bytes.
-
-    Splits the 16-bit value into low and high bytes (little-endian).
-    """
-    low_byte = power_value & 0xFF
-    high_byte = (power_value >> 8) & 0xFF
-
-    # Write the two bytes into consecutive positions in the encoded_values
-    byte_index = index * 2
-    if byte_index < len(field.encoded_values):
-        field.encoded_values[byte_index] = low_byte
-    if byte_index + 1 < len(field.encoded_values):
-        field.encoded_values[byte_index + 1] = high_byte
-
-
 def _swap_or_overwrite_fields(primary: Field, secondary: DeveloperField, mode: str) -> bool:
     """Apply the requested mode to a single primary/secondary pair.
 
-    Important nuance for developer fields like ``dev_field_0_0``:
-    some devices embed incorrect scale/offset metadata for these fields,
-    so using decoded values (``get_values()``) can yield nonsense such as
-    -127 W for perfectly valid data. Other tools (e.g. Garmin Connect,
-    [compare-the-watts.com](https://compare-the-watts.com/)) appear to treat the
-    *raw* encoded developer values as watts.
-
-    For dev_field_0_0 specifically, the encoded_values contain pairs of bytes
-    that must be combined into 16-bit values (little-endian).
+    We always work with *encoded* raw values, never scaled/offset "human"
+    values, so that we preserve the exact on-disk representation the device
+    used (including developer fields like ``dev_field_0_0``).
 
     Returns True when the primary field is modified.
     """
     primary_raw = list(primary.encoded_values)
-
-    # Special handling for dev_field_0_0 which uses multi-byte encoding
-    if secondary.field_id == 0:  # dev_field_0_0
-        LOGGER.debug(f"Using special decoding for dev_field_0_0 with field_id {secondary.field_id}")
-        secondary_values = _decode_dev_field_0_0(secondary.encoded_values)
-        LOGGER.debug(f"Decoded values: {secondary_values[:5]}")  # Show first 5
-    else:
-        # For other developer fields, use raw encoded values
-        LOGGER.debug(f"Using standard decoding for field with field_id {secondary.field_id}")
-        secondary_values = list(secondary.encoded_values)
+    # Always use raw encoded developer values – they already reflect the
+    # correct FIT base type (e.g. UINT16 for Power2).
+    LOGGER.debug("Using raw encoded values for developer field_id %s", secondary.field_id)
+    secondary_values = list(secondary.encoded_values)
 
     # Protect against mismatch by matching value counts.
     max_length = max(len(primary_raw), len(secondary_values))
@@ -222,77 +173,50 @@ def _swap_or_overwrite_fields(primary: Field, secondary: DeveloperField, mode: s
 
     for index in range(max_length):
         p_raw = primary_raw[index] if index < len(primary_raw) else None
-        s_value = secondary_values[index] if index < len(secondary_values) else None
+        s_raw = secondary_values[index] if index < len(secondary_values) else None
 
         # No secondary value at this index
-        if s_value is None:
+        if s_raw is None:
             continue
 
-        # For dev_field_0_0, s_value is already the decoded 16-bit power value
-        # For other fields, s_value is the raw encoded value
-        if secondary.field_id == 0:
-            s_raw = s_value  # Already decoded to 16-bit
-        else:
-            s_raw = s_value  # Raw encoded value
-
         # Skip explicit invalid raw sentinel for the developer field, if present
-        # For dev_field_0_0, we've already decoded to 16-bit, so use primary field's validation
-        if secondary.field_id == 0:
-            # For dev_field_0_0, s_raw is already decoded to 16-bit, validate against primary field type
-            if primary.base_type and not primary.base_type.is_valid(s_raw):
-                LOGGER.debug(
-                    "Skipping dev_field_0_0 decoded value at index %s: %s not valid for primary type %s "
-                    "(range [%s, %s])",
-                    index,
-                    s_raw,
-                    primary.base_type.name,
-                    primary.base_type.min,
-                    primary.base_type.max,
-                )
-                continue
-        else:
-            # For other fields, use the original validation logic
-            if secondary.base_type and s_raw == secondary.base_type.invalid_raw_value():
-                LOGGER.debug(
-                    "Skipping developer field encoded sentinel at index %s: raw=%s", index, s_raw
-                )
-                continue
+        if secondary.base_type and s_raw == secondary.base_type.invalid_raw_value():
+            LOGGER.debug(
+                "Skipping developer field encoded sentinel at index %s: raw=%s", index, s_raw
+            )
+            continue
 
-            # Ensure the encoded value is valid for the primary field's base type
-            if primary.base_type and not primary.base_type.is_valid(s_raw):
-                LOGGER.debug(
-                    "Skipping developer field encoded value at index %s: raw=%s not valid for primary type %s "
-                    "(range [%s, %s])",
-                    index,
-                    s_raw,
-                    primary.base_type.name,
-                    primary.base_type.min,
-                    primary.base_type.max,
-                )
-                continue
+        # Ensure the encoded value is valid for the primary field's base type
+        if primary.base_type and not primary.base_type.is_valid(s_raw):
+            LOGGER.debug(
+                "Skipping developer field encoded value at index %s: raw=%s not valid for primary type %s "
+                "(range [%s, %s])",
+                index,
+                s_raw,
+                primary.base_type.name,
+                primary.base_type.min,
+                primary.base_type.max,
+            )
+            continue
 
         if mode == MODE_SWAP:
             # Swap: set primary to secondary value, and update secondary with original primary value
-            primary.set_value(index, s_raw)
+            primary.set_encoded_value(index, s_raw)
             if p_raw is not None:
-                if secondary.field_id == 0:
-                    # For dev_field_0_0, we need to encode the 16-bit value back to bytes
-                    _encode_dev_field_0_0_value(secondary, index, p_raw)
-                else:
-                    # For other fields, set the encoded value directly
-                    try:
-                        secondary.set_encoded_value(index, p_raw)
-                    except Exception as exc:  # pragma: no cover - defensive
-                        LOGGER.debug(
-                            "Failed to write swapped primary value back to developer field at index %s: %s",
-                            index,
-                            exc,
-                        )
+                # Write the original primary raw encoding back into the developer field
+                try:
+                    secondary.set_encoded_value(index, p_raw)
+                except Exception as exc:  # pragma: no cover - defensive
+                    LOGGER.debug(
+                        "Failed to write swapped primary value back to developer field at index %s: %s",
+                        index,
+                        exc,
+                    )
             changed = True
         elif mode == MODE_OVERWRITE:
             # Only update when there is an actual change in raw encoding
             if p_raw != s_raw:
-                primary.set_value(index, s_raw)
+                primary.set_encoded_value(index, s_raw)
                 changed = True
         else:
             raise ValueError(f"Unsupported mode '{mode}'")

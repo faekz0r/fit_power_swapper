@@ -285,21 +285,96 @@ class DeveloperField:
     """A developer field with its value."""
     num: int
     name: str
-    value: Any
-    base_type: int
+    value: Any  # raw encoded value(s), matching FIT base type semantics
+    base_type: int  # FIT base type id from FitConstants
     developer_data_index: int
 
     def get_encoded_bytes(self) -> bytes:
-        """Get the encoded bytes for this field's value."""
-        # For developer fields, the encoding is typically the raw bytes
+        """Get the encoded bytes for this developer field's value.
+
+        We treat developer fields on the wire just like normal FIT fields:
+        - numeric values are encoded according to ``base_type``
+        - lists represent array-valued fields
+        - raw ``bytes`` values are passed through as-is
+        """
+        # Raw byte buffers are passed through unchanged
         if isinstance(self.value, (bytes, bytearray)):
             return bytes(self.value)
-        elif isinstance(self.value, list):
-            # Convert list of bytes to bytes
-            return bytes(self.value)
+
+        bt = self.base_type
+
+        # Strings: mirror FitField string handling
+        if bt == FitConstants.BASE_TYPE_STRING:
+            if isinstance(self.value, str):
+                return self.value.encode("utf-8") + b"\x00"
+            if isinstance(self.value, (bytes, bytearray)):
+                return bytes(self.value)
+            if isinstance(self.value, list):
+                if not self.value:
+                    return b"\x00"
+                if isinstance(self.value[0], str):
+                    joined = "\x00".join(self.value)
+                    return joined.encode("utf-8") + b"\x00"
+                return bytes(int(v) & 0xFF for v in self.value)
+            return b"\x00"
+
+        # Normalise to a list of numeric encoded values
+        if isinstance(self.value, list):
+            values = self.value
         else:
-            # For now, assume it's already properly encoded
-            return bytes([self.value]) if isinstance(self.value, int) else b'\x00'
+            values = [self.value]
+
+        out = bytearray()
+        for v in values:
+            # 1‑byte unsigned types and enums
+            if bt in (
+                FitConstants.BASE_TYPE_UINT8,
+                FitConstants.BASE_TYPE_UINT8Z,
+                FitConstants.BASE_TYPE_ENUM,
+                FitConstants.BASE_TYPE_BYTE,
+            ):
+                out.extend(struct.pack("<B", int(v) & 0xFF))
+            # 1‑byte signed
+            elif bt == FitConstants.BASE_TYPE_SINT8:
+                out.extend(struct.pack("<b", int(v)))
+            # 2‑byte unsigned
+            elif bt in (
+                FitConstants.BASE_TYPE_UINT16,
+                FitConstants.BASE_TYPE_UINT16Z,
+            ):
+                out.extend(struct.pack("<H", int(v) & 0xFFFF))
+            # 2‑byte signed
+            elif bt == FitConstants.BASE_TYPE_SINT16:
+                out.extend(struct.pack("<h", int(v)))
+            # 4‑byte unsigned
+            elif bt in (
+                FitConstants.BASE_TYPE_UINT32,
+                FitConstants.BASE_TYPE_UINT32Z,
+            ):
+                out.extend(struct.pack("<I", int(v) & 0xFFFFFFFF))
+            # 4‑byte signed
+            elif bt == FitConstants.BASE_TYPE_SINT32:
+                out.extend(struct.pack("<i", int(v)))
+            # 8‑byte signed
+            elif bt == FitConstants.BASE_TYPE_SINT64:
+                out.extend(struct.pack("<q", int(v)))
+            # 8‑byte unsigned
+            elif bt in (
+                FitConstants.BASE_TYPE_UINT64,
+                FitConstants.BASE_TYPE_UINT64Z,
+            ):
+                out.extend(struct.pack("<Q", int(v)))
+            # 4‑byte float
+            elif bt == FitConstants.BASE_TYPE_FLOAT32:
+                out.extend(struct.pack("<f", float(v)))
+            # 8‑byte float
+            elif bt == FitConstants.BASE_TYPE_FLOAT64:
+                out.extend(struct.pack("<d", float(v)))
+            else:
+                # Fallback: best-effort single byte
+                out.extend(struct.pack("<B", int(v) & 0xFF))
+
+        return bytes(out)
 
 
 @dataclass
