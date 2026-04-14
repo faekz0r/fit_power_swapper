@@ -1,11 +1,12 @@
-# FIT Power Stream Swapper
+# FIT Stream Swapper
 
-A Tkinter GUI application for swapping Garmin FIT cycling files' primary power data with a secondary developer field named `dev_field_0_0`.
+A Tkinter GUI application for swapping Garmin FIT **power** (primary vs `dev_field_0_0` / Power2) or **heart rate** (primary `heart_rate` / `heartrate` vs wrist fields such as `unknown_136`, `wrist_heart_rate`, or `WristHeartRate`).
 
 ## Features
 
-- **Swap Mode**: Exchange primary power data with dev_field_0_0 values
-- **Overwrite Mode**: Replace primary power with dev_field_0_0 values (leaving dev_field_0_0 unchanged)
+- **Data target**: Power or heart rate
+- **Swap Mode**: Exchange primary with secondary stream values
+- **Overwrite Mode**: Replace primary with secondary (secondary unchanged in overwrite mode for power; same semantics for HR)
 - **Flexible Output**: Choose a custom output file or use mode-specific suffixes (`-swapped` for swap mode, `-overwritten` for overwrite mode)
 - **Safety Checks**: Prevents accidental overwriting and validates file existence
 - **Progress Feedback**: Shows detailed statistics about processed records
@@ -35,18 +36,17 @@ python fit_power_swapper.py
 
 ### GUI Steps
 1. Click "Browse..." to select a Garmin FIT file
-2. Choose processing mode:
-   - **Swap**: Exchange primary power ↔ dev_field_0_0
-   - **Overwrite**: Copy dev_field_0_0 → primary power
-3. Optionally specify an output file path
-4. Click "Process" to generate the modified FIT file
+2. Choose **Data target**: Power or Heart rate
+3. Choose processing mode: **Swap** or **Overwrite**
+4. Optionally specify an output file path
+5. Click "Process" to generate the modified FIT file
 
 ### CLI
 
 You can also use a simple CLI:
 
 ```bash
-python fit_power_swapper.py input.fit [output.fit] --mode {swap,overwrite}
+python fit_power_swapper.py input.fit [output.fit] --mode {swap,overwrite} [--target {power,hr}]
 ```
 
 - If `output.fit` is omitted, the tool writes alongside the input file with:
@@ -55,14 +55,14 @@ python fit_power_swapper.py input.fit [output.fit] --mode {swap,overwrite}
 
 ## File Requirements
 
-- Input file must be a valid Garmin FIT file (`.fit` extension)
-- File must contain `record` messages with both:
-  - Primary `power` field
-  - Developer field `dev_field_0_0` (field definition number 0, commonly named `Power2`)
+**Power (`--target power`, default)**  
+- `record` messages with primary `power` and developer field `dev_field_0_0` (definition number 0, often `Power2`).
 
-**Important**: This tool is designed for FIT files that contain a developer field with definition number 0 (`dev_field_0_0`). These are typically created by cycling computers or power meters that record secondary power data (e.g., from a second power source, sensor, or calculated power values).
+**Heart rate (`--target hr`)**  
+- Uses **fitdecode** (not fit-tool) to read raw `record` frames, swap bytes for **field definition 3** (primary `heart_rate`) and **136** (Garmin wrist / `unknown_136`), then rewrite the file CRC.  
+- `fit-tool` often omits manufacturer fields like `unknown_136`, so HR mode must patch the file at the byte level.
 
-If your FIT file doesn't contain a `dev_field_0_0` developer field, the tool will report that no suitable records were found. Regular FIT files from standard cycling computers usually don't have this field.
+If definition **136** is absent from your activity’s record layout, the tool reports that no suitable records were found.
 
 ## Output
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Tkinter/CLI utility for swapping Garmin FIT primary power data with a secondary
-developer field with definition number 0 (commonly named ``Power2``).
+Tkinter/CLI utility for swapping Garmin FIT primary streams with a secondary
+source: power vs ``dev_field_0_0`` (Power2), or heart rate vs wrist HR
+(Garmin dual-HR: field definition **136** in ``record`` messages; ``fit-tool`` often omits these, so HR mode uses **fitdecode** and patches raw frames).
 
 Usage
 -----
@@ -9,7 +10,7 @@ GUI:
     python fit_power_swapper.py
 
 CLI:
-    python fit_power_swapper.py INPUT.fit [OUTPUT.fit] --mode {swap,overwrite}
+    python fit_power_swapper.py INPUT.fit [OUTPUT.fit] --mode {swap,overwrite} [--target {power,hr}]
 
 If no output path is provided, the tool saves alongside the original file with
 either a ``-swapped`` or ``-overwritten`` suffix, depending on the mode.
@@ -20,7 +21,8 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
-from typing import Optional, TYPE_CHECKING
+from pathlib import Path
+from typing import Optional, TYPE_CHECKING, Union
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -40,6 +42,15 @@ MODE_SWAP = "swap"
 MODE_OVERWRITE = "overwrite"
 VALID_MODES = {MODE_SWAP, MODE_OVERWRITE}
 
+TARGET_POWER = "power"
+TARGET_HR = "hr"
+VALID_TARGETS = {TARGET_POWER, TARGET_HR}
+
+# FIT profile: heart_rate in ``record`` messages. Garmin wrist HR in dual-HR
+# files is commonly stored as manufacturer field definition number 136.
+HR_PRIMARY_DEF_NUM = 3
+HR_WRIST_DEF_NUM = 136
+
 
 @dataclass
 class ProcessingStats:
@@ -52,15 +63,21 @@ class ProcessingStats:
 
 
 
-def _resolve_field_by_name(message: DataMessage, target_name: str) -> Optional[Field]:
-    """Return a field by name, ignoring case."""
-    field = message.get_field_by_name(target_name)
-    if field and field.is_valid():
-        return field
-    lower = target_name.lower()
+def _resolve_field_by_names(message: DataMessage, target_names: list[str], target_ids: list[int] = None) -> Optional[Field]:
+    """Return a field matching any of the provided names or IDs, ignoring case."""
+    lowered_targets = [name.lower() for name in target_names]
+    target_ids = target_ids or []
+    for name in target_names:
+        field = message.get_field_by_name(name)
+        if field and field.is_valid():
+            return field
     for candidate in message.fields:
-        if candidate.name and candidate.name.lower() == lower and candidate.is_valid():
-            return candidate
+        if candidate.is_valid():
+            if candidate.name and candidate.name.lower() in lowered_targets:
+                return candidate
+            field_id = getattr(candidate, 'field_id', getattr(candidate, 'num', None))
+            if field_id in target_ids:
+                return candidate
     return None
 
 
@@ -72,19 +89,21 @@ def _resolve_developer_field_by_number(message: DataMessage, field_id: int) -> O
     return None
 
 
-def _swap_or_overwrite_fields(primary: Field, secondary: DeveloperField, mode: str) -> bool:
+def _swap_or_overwrite_fields(primary: Field, secondary: Union[Field, DeveloperField], mode: str) -> bool:
     """Apply the requested mode to a single primary/secondary pair.
 
     We always work with *encoded* raw values, never scaled/offset "human"
     values, so that we preserve the exact on-disk representation the device
     used (including developer fields like ``dev_field_0_0``).
 
+    ``secondary`` may be a standard ``Field`` (e.g. wrist HR) or a
+    ``DeveloperField`` (e.g. secondary power).
+
     Returns True when the primary field is modified.
     """
     primary_raw = list(primary.encoded_values)
-    # Always use raw encoded developer values – they already reflect the
-    # correct FIT base type (e.g. UINT16 for Power2).
-    LOGGER.debug("Using raw encoded values for developer field_id %s", secondary.field_id)
+    sec_id = getattr(secondary, "field_id", getattr(secondary, "num", "?"))
+    LOGGER.debug("Using raw encoded values for secondary field_id %s", sec_id)
     secondary_values = list(secondary.encoded_values)
 
     # Protect against mismatch by matching value counts.
@@ -99,17 +118,17 @@ def _swap_or_overwrite_fields(primary: Field, secondary: DeveloperField, mode: s
         if s_raw is None:
             continue
 
-        # Skip explicit invalid raw sentinel for the developer field, if present
+        # Skip explicit invalid raw sentinel for the secondary field, if present
         if secondary.base_type and s_raw == secondary.base_type.invalid_raw_value():
             LOGGER.debug(
-                "Skipping developer field encoded sentinel at index %s: raw=%s", index, s_raw
+                "Skipping secondary field encoded sentinel at index %s: raw=%s", index, s_raw
             )
             continue
 
         # Ensure the encoded value is valid for the primary field's base type
         if primary.base_type and not primary.base_type.is_valid(s_raw):
             LOGGER.debug(
-                "Skipping developer field encoded value at index %s: raw=%s not valid for primary type %s "
+                "Skipping secondary encoded value at index %s: raw=%s not valid for primary type %s "
                 "(range [%s, %s])",
                 index,
                 s_raw,
@@ -123,12 +142,11 @@ def _swap_or_overwrite_fields(primary: Field, secondary: DeveloperField, mode: s
             # Swap: set primary to secondary value, and update secondary with original primary value
             primary.set_encoded_value(index, s_raw)
             if p_raw is not None:
-                # Write the original primary raw encoding back into the developer field
                 try:
                     secondary.set_encoded_value(index, p_raw)
                 except Exception as exc:  # pragma: no cover - defensive
                     LOGGER.debug(
-                        "Failed to write swapped primary value back to developer field at index %s: %s",
+                        "Failed to write swapped primary value back to secondary field at index %s: %s",
                         index,
                         exc,
                     )
@@ -144,13 +162,17 @@ def _swap_or_overwrite_fields(primary: Field, secondary: DeveloperField, mode: s
     return changed
 
 
-def swap_power_streams(fit_file: FitFile, mode: str) -> ProcessingStats:
-    """Mutate the provided ``FitFile`` by swapping/overwriting power fields."""
+def swap_streams(fit_file: FitFile, mode: str, target: str = TARGET_POWER) -> ProcessingStats:
+    """Mutate the provided ``FitFile`` by swapping/overwriting power fields (fit-tool)."""
     if mode not in VALID_MODES:
         raise ValueError(f"Mode must be one of {sorted(VALID_MODES)}, got '{mode}'")
+    if target != TARGET_POWER:
+        raise ValueError(
+            f"swap_streams only supports target '{TARGET_POWER}' (HR uses swap_hr_streams_fitdecode)."
+        )
 
     total_record_messages = 0
-    records_with_power2 = 0
+    records_with_secondary = 0
     updated_records = 0
 
     for record in fit_file.records:
@@ -166,28 +188,31 @@ def swap_power_streams(fit_file: FitFile, mode: str) -> ProcessingStats:
 
         total_record_messages += 1
 
-        primary_field = _resolve_field_by_name(message, "power")
-        secondary_field = _resolve_developer_field_by_number(message, 0)  # dev_field_0_0
+        primary_field = _resolve_field_by_names(message, ["power"])
+        secondary_field = _resolve_developer_field_by_number(message, 0)
 
         if not secondary_field:
             continue
 
-        records_with_power2 += 1
+        records_with_secondary += 1
 
         if not primary_field:
-            LOGGER.debug("Record lacks primary power; skipping.")
+            LOGGER.debug("Record lacks primary field; skipping.")
             continue
 
         try:
             if _swap_or_overwrite_fields(primary_field, secondary_field, mode):
                 updated_records += 1
             else:
-                LOGGER.debug(f"Record {total_record_messages}: no changes made (possibly invalid dev_field_0_0 values)")
+                LOGGER.debug(
+                    "Record %s: no changes made (possibly invalid secondary values)",
+                    total_record_messages,
+                )
         except Exception as exc:  # pragma: no cover - defensive logging
             LOGGER.exception("Failed to manipulate record message: %s", exc)
             raise
 
-    if records_with_power2 == 0:
+    if records_with_secondary == 0:
         raise ValueError(
             "No developer field 'dev_field_0_0' found in any record messages.\n\n"
             "This tool requires FIT files that contain a developer field with definition number 0.\n"
@@ -195,9 +220,10 @@ def swap_power_streams(fit_file: FitFile, mode: str) -> ProcessingStats:
             "secondary power data (e.g., from a second power source or sensor).\n\n"
             "If you have a FIT file from a different source, it may not contain the required dev_field_0_0."
         )
+
     if updated_records == 0:
         raise ValueError(
-            f"No records updated. Found {records_with_power2} records with dev_field_0_0, "
+            f"No records updated. Found {records_with_secondary} records with dev_field_0_0, "
             "but all dev_field_0_0 values were invalid (outside valid range 0-65535) or "
             "primary power fields were missing.\n\n"
             "This can happen if:\n"
@@ -208,7 +234,122 @@ def swap_power_streams(fit_file: FitFile, mode: str) -> ProcessingStats:
 
     return ProcessingStats(
         total_record_messages=total_record_messages,
-        records_with_power2=records_with_power2,
+        records_with_power2=records_with_secondary,
+        updated_records=updated_records,
+    )
+
+
+def _record_def_byte_ranges(def_mesg) -> tuple[dict[int, tuple[int, int]], int]:
+    """Map FIT field definition number to ``(start, end)`` byte offsets in a data frame chunk.
+
+    ``FitChunk.bytes`` layout: byte 0 is the FIT record header; field payloads follow
+    in ``def_mesg.all_field_defs`` order (same order fitdecode reads them).
+    """
+    pos = 1
+    ranges: dict[int, tuple[int, int]] = {}
+    for fd in def_mesg.all_field_defs:
+        ranges[fd.def_num] = (pos, pos + fd.size)
+        pos += fd.size
+    return ranges, pos
+
+
+def swap_hr_streams_fitdecode(input_path: str, output_path: str, mode: str) -> ProcessingStats:
+    """Swap or overwrite primary HR (def 3) with wrist HR (def 136) using raw FIT bytes.
+
+    ``fit-tool`` often drops manufacturer-specific record fields such as ``unknown_136``,
+    so HR mode does **not** use fit-tool; it uses fitdecode with ``keep_raw_chunks=True``,
+    patches the underlying frame bytes, and rewrites the trailing file CRC.
+    """
+    import fitdecode
+    from fitdecode import FIT_FRAME_DATA
+    from fitdecode import utils as fitdecode_utils
+
+    path = Path(input_path)
+    buf = bytearray(path.read_bytes())
+    if len(buf) < 16:
+        raise ValueError("File too small to be a FIT file.")
+
+    total_record_messages = 0
+    records_with_wrist = 0
+    updated_records = 0
+
+    with fitdecode.FitReader(str(path), keep_raw_chunks=True) as fit:
+        for frame in fit:
+            if frame.frame_type != FIT_FRAME_DATA:
+                continue
+            if frame.name != "record":
+                continue
+            chunk = frame.chunk
+            if chunk is None:
+                raise RuntimeError(
+                    "HR swap requires raw record chunks; got chunk=None "
+                    "(fitdecode keep_raw_chunks=True)."
+                )
+
+            total_record_messages += 1
+            cbytes = chunk.bytes
+            ranges, payload_end = _record_def_byte_ranges(frame.def_mesg)
+            if payload_end != len(cbytes):
+                LOGGER.debug(
+                    "Record chunk length mismatch (payload_end=%s, len=%s); skipping record",
+                    payload_end,
+                    len(cbytes),
+                )
+                continue
+
+            if HR_WRIST_DEF_NUM not in ranges or HR_PRIMARY_DEF_NUM not in ranges:
+                continue
+
+            pr = ranges[HR_PRIMARY_DEF_NUM]
+            wr = ranges[HR_WRIST_DEF_NUM]
+            if pr[1] - pr[0] != wr[1] - wr[0]:
+                LOGGER.debug("HR field byte widths differ (primary %s vs wrist %s); skipping", pr, wr)
+                continue
+
+            records_with_wrist += 1
+            width = pr[1] - pr[0]
+            base = chunk.offset
+            pi = base + pr[0]
+            wi = base + wr[0]
+            if pi < 0 or wi < 0 or pi + width > len(buf) or wi + width > len(buf):
+                LOGGER.debug("Record slice out of file bounds; skipping")
+                continue
+
+            if mode == MODE_SWAP:
+                for i in range(width):
+                    buf[pi + i], buf[wi + i] = buf[wi + i], buf[pi + i]
+                updated_records += 1
+            elif mode == MODE_OVERWRITE:
+                if any(buf[pi + i] != buf[wi + i] for i in range(width)):
+                    for i in range(width):
+                        buf[pi + i] = buf[wi + i]
+                    updated_records += 1
+            else:
+                raise ValueError(f"Unsupported mode '{mode}'")
+
+    if records_with_wrist == 0:
+        raise ValueError(
+            "No record messages with wrist HR (FIT field definition 136) found.\n\n"
+            "Garmin dual-HR activities usually store wrist BPM in definition slot 136 "
+            "(``unknown_136`` in fitdecode). If your file uses a different layout, "
+            "inspect it with fitdecode and extend the tool."
+        )
+
+    if updated_records == 0:
+        return ProcessingStats(
+            total_record_messages=total_record_messages,
+            records_with_power2=records_with_wrist,
+            updated_records=0,
+        )
+
+    crc = fitdecode_utils.compute_crc(memoryview(buf)[:-2])
+    buf[-2:] = crc.to_bytes(2, "little")
+    Path(output_path).write_bytes(buf)
+    LOGGER.info("Wrote HR-adjusted FIT (fitdecode raw patch): %s", output_path)
+
+    return ProcessingStats(
+        total_record_messages=total_record_messages,
+        records_with_power2=records_with_wrist,
         updated_records=updated_records,
     )
 
@@ -222,8 +363,21 @@ def derive_output_path(input_path: str, mode: str = "swap") -> str:
     return os.path.join(directory, f"{stem}-{suffix}{ext}")
 
 
-def process_fit_file(input_path: str, output_path: str, mode: str) -> ProcessingStats:
-    """Process FIT file using fit-tool and our Python FIT encoder to preserve ALL data including manufacturer-specific fields."""
+def process_fit_file(input_path: str, output_path: str, mode: str, target: str = TARGET_POWER) -> ProcessingStats:
+    """Process FIT: power via fit-tool + encoder; HR via fitdecode raw-byte patch + CRC."""
+    import shutil
+
+    if target == TARGET_HR:
+        try:
+            stats = swap_hr_streams_fitdecode(input_path, output_path, mode)
+        except ImportError as exc:
+            raise ImportError(
+                "HR swap requires the 'fitdecode' package. Install dependencies: pip install -r requirements.txt"
+            ) from exc
+        if stats.updated_records == 0:
+            shutil.copy2(input_path, output_path)
+        return stats
+
     try:
         from fit_tool.fit_file import FitFile
         from fit_encoder import FitEncoder, FitMessage, FitField, DeveloperField
@@ -238,12 +392,11 @@ def process_fit_file(input_path: str, output_path: str, mode: str) -> Processing
         LOGGER.error(f"Failed to parse FIT file: {e}")
         raise
 
-    # Apply power swapping logic directly to the fit-tool messages
-    stats = swap_power_streams(fit_file, mode)
+    # Apply swap/overwrite logic directly to the fit-tool messages
+    stats = swap_streams(fit_file, mode, TARGET_POWER)
 
     if stats.updated_records == 0:
         # No changes needed, just copy the file
-        import shutil
         shutil.copy2(input_path, output_path)
         return stats
 
@@ -398,14 +551,15 @@ def _fit_tool_type_to_base_type(fit_tool_type) -> int:
 
 
 class FitPowerSwapperApp:
-    """Tkinter front-end for the FIT power swapper."""
+    """Tkinter front-end for the FIT stream swapper."""
 
     def __init__(self, root: Optional[tk.Tk] = None):
         self.root = root or tk.Tk()
-        self.root.title("FIT Power Stream Swapper")
+        self.root.title("FIT Stream Swapper")
 
         self.input_path_var = tk.StringVar()
         self.output_path_var = tk.StringVar()
+        self.target_var = tk.StringVar(value=TARGET_POWER)
         self.mode_var = tk.StringVar(value=MODE_SWAP)
         self.status_var = tk.StringVar()
 
@@ -428,44 +582,61 @@ class FitPowerSwapperApp:
         input_entry.grid(row=0, column=1, sticky="ew", padx=(8, 8))
         ttk.Button(main_frame, text="Browse...", command=self._select_input).grid(row=0, column=2, sticky="ew")
 
+        # Data target (power vs HR)
+        target_frame = ttk.LabelFrame(main_frame, text="Data target", padding=(12, 8))
+        target_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        target_frame.columnconfigure(0, weight=1)
+        ttk.Radiobutton(
+            target_frame,
+            text="Power (primary vs dev_field_0_0 / Power2)",
+            variable=self.target_var,
+            value=TARGET_POWER,
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(
+            target_frame,
+            text="Heart rate (primary vs unknown_136 / wrist_heart_rate)",
+            variable=self.target_var,
+            value=TARGET_HR,
+        ).grid(row=1, column=0, sticky="w", pady=(4, 0))
+
         # Mode selection
-        mode_frame = ttk.LabelFrame(main_frame, text="Primary power handling", padding=(12, 8))
-        mode_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        mode_frame = ttk.LabelFrame(main_frame, text="Processing mode", padding=(12, 8))
+        mode_frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(12, 0))
         mode_frame.columnconfigure(0, weight=1)
         ttk.Radiobutton(
             mode_frame,
-            text="Swap primary power with dev_field_0_0",
+            text="Swap primary with secondary",
             variable=self.mode_var,
             value=MODE_SWAP,
         ).grid(row=0, column=0, sticky="w")
         ttk.Radiobutton(
             mode_frame,
-            text="Overwrite primary power with dev_field_0_0",
+            text="Overwrite primary with secondary",
             variable=self.mode_var,
             value=MODE_OVERWRITE,
         ).grid(row=1, column=0, sticky="w", pady=(4, 0))
 
         # Output file selection
-        ttk.Label(main_frame, text="Output file (optional):").grid(row=2, column=0, sticky="w", pady=(12, 0))
+        ttk.Label(main_frame, text="Output file (optional):").grid(row=3, column=0, sticky="w", pady=(12, 0))
         output_entry = ttk.Entry(main_frame, textvariable=self.output_path_var, width=50)
-        output_entry.grid(row=2, column=1, sticky="ew", padx=(8, 8), pady=(12, 0))
+        output_entry.grid(row=3, column=1, sticky="ew", padx=(8, 8), pady=(12, 0))
         ttk.Button(main_frame, text="Save As...", command=self._select_output).grid(
-            row=2, column=2, sticky="ew", pady=(12, 0)
+            row=3, column=2, sticky="ew", pady=(12, 0)
         )
 
         ttk.Label(
             main_frame,
             text="Leave blank to save alongside the input file with a '-swapped' suffix.",
             style="Small.TLabel",
-        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         # Status line
         status_label = ttk.Label(main_frame, textvariable=self.status_var, foreground="gray")
-        status_label.grid(row=4, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        status_label.grid(row=5, column=0, columnspan=3, sticky="w", pady=(12, 0))
 
         # Action buttons
         button_frame = ttk.Frame(main_frame)
-        button_frame.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(16, 0))
+        button_frame.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(16, 0))
         button_frame.columnconfigure(0, weight=1)
         button_frame.columnconfigure(1, weight=0)
 
@@ -494,6 +665,7 @@ class FitPowerSwapperApp:
     def _process(self) -> None:
         input_path = self.input_path_var.get().strip()
         mode = self.mode_var.get()
+        target = self.target_var.get()
 
         if not input_path:
             messagebox.showerror("Input required", "Please choose a FIT file to process.")
@@ -505,6 +677,10 @@ class FitPowerSwapperApp:
 
         if mode not in VALID_MODES:
             messagebox.showerror("Invalid mode", "Select a valid processing mode.")
+            return
+
+        if target not in VALID_TARGETS:
+            messagebox.showerror("Invalid target", "Select Power or Heart rate.")
             return
 
         output_path = self.output_path_var.get().strip()
@@ -540,7 +716,7 @@ class FitPowerSwapperApp:
         self.root.config(cursor="wait")
         self.root.update_idletasks()
         try:
-            stats = process_fit_file(input_path, output_path, mode)
+            stats = process_fit_file(input_path, output_path, mode, target)
         except Exception as exc:  # pragma: no cover - GUI runtime safety
             LOGGER.exception("Processing failed")
             messagebox.showerror("Processing error", str(exc))
@@ -552,9 +728,9 @@ class FitPowerSwapperApp:
             )
             messagebox.showinfo(
                 "Success",
-                f"Power streams updated successfully.\n\n"
+                f"Streams updated successfully.\n\n"
                 f"Records updated: {stats.updated_records}\n"
-                f"Records containing dev_field_0_0: {stats.records_with_power2}\n"
+                f"Records containing secondary data: {stats.records_with_power2}\n"
                 f"Saved to: {output_path}",
             )
         finally:
@@ -569,13 +745,26 @@ def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Swap or overwrite power data in FIT files",
-        epilog="Note: Requires FIT files with a 'dev_field_0_0' developer field (typically from devices with secondary power sensors)"
+        description="Swap or overwrite primary power or heart rate in FIT files",
+        epilog=(
+            "Power target: requires dev_field_0_0 (secondary power). "
+            "HR target: requires unknown_136 / wrist_heart_rate / WristHeartRate (wrist HR)."
+        ),
     )
     parser.add_argument("input_file", help="Input FIT file path")
     parser.add_argument("output_file", nargs="?", help="Output FIT file path (optional, defaults to input-swapped.fit or input-overwritten.fit based on mode)")
-    parser.add_argument("--mode", choices=["swap", "overwrite"], default="swap",
-                       help="Mode: 'swap' exchanges power with dev_field_0_0, 'overwrite' replaces power with dev_field_0_0")
+    parser.add_argument(
+        "--mode",
+        choices=["swap", "overwrite"],
+        default="swap",
+        help="Mode: 'swap' exchanges primary with secondary, 'overwrite' replaces primary with secondary",
+    )
+    parser.add_argument(
+        "--target",
+        choices=["power", "hr"],
+        default="power",
+        help="Target stream: 'power' (primary vs dev_field_0_0) or 'hr' (primary vs wrist HR fields)",
+    )
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose logging")
 
     args = parser.parse_args()
@@ -586,6 +775,7 @@ def main() -> None:
 
     input_path = args.input_file
     mode = args.mode
+    target = args.target
 
     # Validate input file
     if not os.path.isfile(input_path):
@@ -612,14 +802,14 @@ def main() -> None:
         print(f"Warning: Output file '{output_path}' already exists and will be overwritten")
 
     try:
-        print(f"Processing '{input_path}' in {mode} mode...")
+        print(f"Processing '{input_path}' in {mode} mode, target={target}...")
         print(f"Output will be saved to: {output_path}")
 
-        stats = process_fit_file(input_path, output_path, mode)
+        stats = process_fit_file(input_path, output_path, mode, target)
 
         print("Success!")
         print(f"  Records processed: {stats.total_record_messages}")
-        print(f"  Records with dev_field_0_0: {stats.records_with_power2}")
+        print(f"  Records with secondary stream: {stats.records_with_power2}")
         print(f"  Records updated: {stats.updated_records}")
 
         return 0
